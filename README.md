@@ -63,4 +63,6 @@ journalctl --user -u airpods-presses -f
 
 ## Licence
 
+MIT, see [`LICENSE`](LICENSE).
+
 The menu in `plugin/` is based on `pods` by SuperUltra, Inc., under the MIT licence in [`plugin/LICENSE`](plugin/LICENSE).
