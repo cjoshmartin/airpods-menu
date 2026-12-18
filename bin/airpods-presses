@@ -1,0 +1,367 @@
+#!/usr/bin/python3 -I
+"""What each squeeze does, set separately for the left and right AirPod.
+
+  airpods-presses get                     settings and choices as JSON (for the AirPods menu)
+  airpods-presses set SIDE PRESS ACTION   e.g. airpods-presses set left double volume_up
+  airpods-presses reset                   put every press back to normal
+  airpods-presses run                     the background helper (airpods-presses.service)
+
+The helper opens its own control link to the AirPods, beside the one podsd uses, and
+asks them to report presses. It only takes over a press (single, double, triple, hold)
+when one side is set to something other than its normal action. While a press is taken
+over, the AirPods no longer act on it themselves; the helper does the action instead.
+"""
+import json, os, signal, socket, subprocess, sys, tempfile, time
+
+HOME = os.path.expanduser("~")
+SETTINGS = os.path.join(HOME, ".config/airpods-presses/settings.json")
+STATE = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "airpods-presses.state")
+
+SIDES = {"left": "Left AirPod", "right": "Right AirPod"}
+# name: (label, code the AirPods report, bit that asks for reports, normal action)
+PRESSES = {
+    "single": ("Squeeze once", 0x05, 0x01, "play_pause"),
+    "double": ("Squeeze twice", 0x06, 0x02, "next"),
+    "triple": ("Squeeze three times", 0x07, 0x04, "previous"),
+    "hold": ("Squeeze and hold", 0x08, 0x08, "noise"),
+}
+ACTIONS = {
+    "play_pause": ("Play / pause", ["omarchy-shell", "media", "playPause"]),
+    "next": ("Next song", ["omarchy-shell", "media", "next"]),
+    "previous": ("Previous song", ["omarchy-shell", "media", "previous"]),
+    "noise": ("Noise control", None),
+    "volume_up": ("Volume up", ["omarchy-audio-output-volume", "raise"]),
+    "volume_down": ("Volume down", ["omarchy-audio-output-volume", "lower"]),
+    "mute_mic": ("Mute microphone", ["omarchy-audio-input-mute"]),
+    "read_text": ("Read highlighted text", [os.path.join(HOME, ".local/bin/speak-selection")]),
+    "nothing": ("Nothing", None),
+}
+
+
+def offered():
+    """Actions for the menu. Reading aloud needs the separate Speak Selection project."""
+    return [a for a, (_, command) in ACTIONS.items()
+            if a != "read_text" or os.access(command[0], os.X_OK)]
+
+
+BUDS = {0x01: "left", 0x02: "right"}
+
+
+def normal():
+    return {s: {p: v[3] for p, v in PRESSES.items()} for s in SIDES}
+
+
+def load():
+    out = normal()
+    try:
+        with open(SETTINGS) as f:
+            saved = json.load(f)
+        for s in SIDES:
+            for p in PRESSES:
+                a = saved.get(s, {}).get(p)
+                if a in ACTIONS:
+                    out[s][p] = a
+    except (OSError, ValueError, AttributeError):
+        pass
+    return out
+
+
+def save(settings):
+    folder = os.path.dirname(SETTINGS)
+    os.makedirs(folder, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=folder)
+    with os.fdopen(fd, "w") as f:
+        json.dump(settings, f, indent=2)
+        f.write("\n")
+    os.replace(tmp, SETTINGS)
+
+
+def claim_bits(settings):
+    """The presses to take over: those where either side differs from normal."""
+    return sum(bit for p, (_, _, bit, usual) in PRESSES.items()
+               if any(settings[s][p] != usual for s in SIDES))
+
+
+def read_state():
+    try:
+        with open(STATE) as f:
+            return f.read().strip()[:20]
+    except OSError:
+        return "stopped"
+
+
+def log(text):
+    print(text, flush=True)
+
+
+# ---------------------------------------------------------------- helper
+
+AAP_PSM = 0x1001
+HELLO = bytes.fromhex("00000400010002000000000000000000")
+FEATURES = bytes.fromhex("040004004d00d700000000000000")
+NOTIFY = bytes.fromhex("040004000f00ffffffffff")
+CONTROL = bytes.fromhex("040004000900")
+STEM_CONFIG = 0x39
+HEADSETS = ("p200A", "p201F")  # AirPods Max: a crown, no stems
+RETRY = (5, 10, 20, 40, 60)
+
+
+def run_helper():
+    import gi
+    gi.require_version("Gio", "2.0")
+    from gi.repository import Gio, GLib
+
+    class Helper:
+        def __init__(self):
+            self.loop = GLib.MainLoop()
+            self.settings = load()
+            self.sock = self.watch = self.mac = None
+            self.heard = self.ready = False
+            self.fails = 0
+            self.sent = None
+            self.sent_at = 0.0
+            self.timers = {}
+            self.children = []
+            self.state("waiting")
+            self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM)
+            self.bus.signal_subscribe("org.bluez", "org.freedesktop.DBus.Properties", "PropertiesChanged",
+                                      None, "org.bluez.Device1", 0, self.on_device)
+            self.bus.signal_subscribe("org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged",
+                                      None, "org.bluez", 0, lambda *_: self.later("check", 5, self.check))
+            os.makedirs(os.path.dirname(SETTINGS), exist_ok=True)
+            self.monitor = Gio.File.new_for_path(os.path.dirname(SETTINGS)).monitor_directory(
+                Gio.FileMonitorFlags.WATCH_MOVES, None)
+            self.monitor.connect("changed", lambda *_: self.later("settings", 0.2, self.on_settings))
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                GLib.unix_signal_add(GLib.PRIORITY_HIGH, sig, self.stop)
+            self.later("check", 2, self.check)
+
+        # -- small tools
+        def later(self, name, seconds, call):
+            old = self.timers.pop(name, None)
+            if old:
+                GLib.source_remove(old)
+
+            def fire():
+                self.timers.pop(name, None)
+                call()
+                return False
+            self.timers[name] = GLib.timeout_add(int(seconds * 1000), fire)
+
+        def cancel(self, *names):
+            for n in names:
+                old = self.timers.pop(n, None)
+                if old:
+                    GLib.source_remove(old)
+
+        def state(self, name):
+            try:
+                with open(STATE, "w") as f:
+                    f.write(name + "\n")
+            except OSError:
+                pass
+
+        # -- which AirPods
+        def target(self):
+            try:
+                objects = self.bus.call_sync("org.bluez", "/", "org.freedesktop.DBus.ObjectManager",
+                                             "GetManagedObjects", None, None, 0, 3000, None).unpack()[0]
+            except GLib.Error:
+                return None
+            for faces in objects.values():
+                d = faces.get("org.bluez.Device1")
+                if not d or not d.get("Connected") or not d.get("Paired"):
+                    continue
+                modalias = d.get("Modalias", "")
+                if "v004C" in modalias and d.get("Icon", "").startswith("audio") \
+                        and not any(h in modalias for h in HEADSETS):
+                    return d["Address"], d.get("Adapter", "")
+            return None
+
+        def on_device(self, _c, _s, _path, _i, _n, params):
+            if "Connected" in params.unpack()[1]:
+                self.fails = 0
+                # podsd opens its own link first; give it a few seconds.
+                self.later("check", 4, self.check)
+
+        def on_settings(self):
+            new = load()
+            if new != self.settings:
+                self.settings = new
+                log("settings changed")
+                self.check()
+
+        def check(self):
+            bits = claim_bits(self.settings)
+            found = self.target()
+            if not found or not bits:
+                self.close(release=True)
+                self.state("waiting" if bits else "normal")
+                return
+            if self.sock and self.mac == found[0]:
+                if self.ready and self.sent != bits:
+                    self.claim()
+                return
+            self.close(release=True)
+            self.open(found[0])
+
+        # -- the link
+        def open(self, mac):
+            self.state("connecting")
+            s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_SEQPACKET, socket.BTPROTO_L2CAP)
+            s.settimeout(5)
+            try:
+                s.connect((mac, AAP_PSM))
+                s.settimeout(2)
+                s.send(HELLO)
+            except OSError as e:
+                s.close()
+                self.retry(f"could not open the link: {e}")
+                return
+            self.sock, self.mac, self.heard, self.ready, self.sent = s, mac, False, False, None
+            self.watch = GLib.io_add_watch(s.fileno(), GLib.PRIORITY_DEFAULT,
+                                           GLib.IOCondition.IN | GLib.IOCondition.HUP | GLib.IOCondition.ERR,
+                                           self.on_data)
+            self.later("step", 1.5, self.step_features)
+
+        def step_features(self):
+            if not self.heard:
+                self.close()
+                self.retry("the AirPods did not answer")
+                return
+            if self.send(FEATURES):
+                self.later("step", 1, self.step_notify)
+
+        def step_notify(self):
+            if self.send(NOTIFY):
+                self.later("step", 1, self.step_ready)
+
+        def step_ready(self):
+            self.ready = True
+            self.fails = 0
+            self.claim()
+
+        def send(self, packet):
+            try:
+                self.sock.send(packet)
+                return True
+            except (OSError, AttributeError) as e:
+                self.close()
+                self.retry(f"could not send: {e}")
+                return False
+
+        def claim(self):
+            bits = claim_bits(self.settings)
+            if self.send(CONTROL + bytes([STEM_CONFIG, bits, 0, 0, 0])):
+                if self.sent != bits:
+                    log(f"handling presses: {', '.join(p for p, v in PRESSES.items() if v[2] & bits)}")
+                self.sent, self.sent_at = bits, time.monotonic()
+                self.state("ready")
+
+        def retry(self, why):
+            wait = RETRY[min(self.fails, len(RETRY) - 1)]
+            self.fails += 1
+            log(f"{why}; trying again in {wait}s")
+            self.state("retrying")
+            self.later("check", wait, self.check)
+
+        def close(self, release=False):
+            self.cancel("step")
+            if self.watch:
+                GLib.source_remove(self.watch)
+                self.watch = None
+            if self.sock:
+                if release and self.sent:
+                    try:  # hand the presses back to the AirPods
+                        self.sock.send(CONTROL + bytes([STEM_CONFIG, 0, 0, 0, 0]))
+                        time.sleep(0.3)
+                    except OSError:
+                        pass
+                self.sock.close()
+            self.sock, self.ready, self.sent = None, False, None
+
+        def on_data(self, _fd, condition):
+            data = b""
+            if condition & GLib.IOCondition.IN:
+                try:
+                    data = self.sock.recv(4096)
+                except OSError:
+                    pass
+            if not data:
+                self.watch = None  # returning False removes it
+                self.close()
+                self.retry("the link closed")
+                return False
+            self.heard = True
+            if len(data) >= 8 and data[:4] == b"\x04\x00\x04\x00":
+                if data[4] == 0x19:
+                    self.on_press(data[6], data[7])
+                elif data[4] == 0x06 and self.ready and time.monotonic() - self.sent_at > 2:
+                    # A bud went in or out, or they came back from another device: ask again.
+                    self.claim()
+            return True
+
+        # -- presses
+        def on_press(self, code, bud):
+            press = next((p for p, v in PRESSES.items() if v[1] == code), None)
+            side = BUDS.get(bud)
+            if not press or not side or not (self.sent or 0) & PRESSES[press][2]:
+                return
+            action = self.settings[side][press]
+            log(f"{side} {press}: {action}")
+            command = self.noise_command() if action == "noise" else ACTIONS[action][1]
+            if command:
+                self.children = [c for c in self.children if c.poll() is None]
+                try:
+                    self.children.append(subprocess.Popen(
+                        command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+                except OSError as e:
+                    log(f"could not run {command[0]}: {e}")
+
+        def noise_command(self):
+            """Noise cancelling and transparency take turns, as a squeeze and hold does."""
+            try:
+                now = json.loads(subprocess.run(["pods", "status"], capture_output=True, text=True,
+                                                timeout=2).stdout).get("noise_mode")
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                now = None
+            return ["pods", "ctl", "noise:transparency" if now == 1 else "noise:anc"]
+
+        def stop(self):
+            self.close(release=True)
+            self.state("stopped")
+            self.loop.quit()
+            return False
+
+    Helper().loop.run()
+    return 0
+
+
+# ---------------------------------------------------------------- command line
+
+def main(args):
+    if args == ["get"]:
+        s = load()
+        print(json.dumps({
+            "state": read_state(),
+            "sides": [{"id": k, "label": v} for k, v in SIDES.items()],
+            "presses": [{"id": k, "label": v[0], "normal": v[3]} for k, v in PRESSES.items()],
+            "actions": [{"id": a, "label": ACTIONS[a][0]} for a in offered()],
+            "settings": s}))
+        return 0
+    if len(args) == 4 and args[0] == "set" and args[1] in SIDES and args[2] in PRESSES and args[3] in ACTIONS:
+        s = load()
+        s[args[1]][args[2]] = args[3]
+        save(s)
+        return 0
+    if args == ["reset"]:
+        save(normal())
+        return 0
+    if args == ["run"]:
+        return run_helper()
+    print(__doc__.strip(), file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

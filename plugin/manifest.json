@@ -1,0 +1,49 @@
+{
+  "schemaVersion": 1,
+  "id": "josh.pods",
+  "name": "AirPods",
+  "version": "1.0.8",
+  "author": "Josh (based on superwhisper.pods 1.0.8 by SuperUltra, Inc.)",
+  "license": "MIT",
+  "description": "AirPods in the Omarchy bar: per-pod and case battery, listening mode, adaptive noise level, conversation awareness, one-bud ANC and ear detection. Plus connect and disconnect for each paired pair. And what each squeeze does, set separately for the left and right AirPod.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "AirPods",
+    "description": "Battery for each pod and the case, plus the listening controls macOS keeps in its Sound menu.",
+    "category": "Audio",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "hideWhenDisconnected": false,
+      "showBatteryPercent": false,
+      "ctlPath": ""
+    },
+    "schema": [
+      {
+        "key": "hideWhenDisconnected",
+        "type": "boolean",
+        "label": "Hide the icon when no AirPods are connected",
+        "defaultValue": false
+      },
+      {
+        "key": "showBatteryPercent",
+        "type": "boolean",
+        "label": "Show the battery percentage beside the icon",
+        "description": "The lowest pod, or the headphones, in the bar.",
+        "defaultValue": false
+      },
+      {
+        "key": "ctlPath",
+        "type": "path",
+        "label": "Path to pods-ctl",
+        "description": "Leave empty to find pods-ctl on PATH.",
+        "defaultValue": ""
+      }
+    ]
+  }
+}

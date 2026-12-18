@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""Send sound and the microphone to whichever AirPods are being worn.
+
+Pods watches one pair at a time. When that pair is worn, sound goes to it.
+When it is taken off and another pair is connected, sound goes to the other.
+The microphone goes with the sound: Pods' own high quality microphone for the
+pair it watches, the ordinary Bluetooth one for the other pair.
+Nothing happens between those changes, so a manual choice sticks.
+
+Pods only moves to another pair when the one it watches disconnects. So when
+the watched pair has been off for HANDOFF seconds and the sound is already on
+the other pair, that unworn pair is disconnected and Pods (and its bar menu)
+moves to the pair being worn. Putting the other pair on reconnects it.
+
+  airpods-follow            run (airpods-follow.service does this)
+  airpods-follow --status   show what it sees and would choose
+"""
+import json, os, queue, subprocess, sys, threading, time
+from pathlib import Path
+
+APPLE = "v004c"
+SETTLE = 1.0  # seconds a change must last, so a brief sensor flicker is ignored
+HANDOFF = 20.0  # seconds the watched pair must stay off before Pods is moved
+KEYS = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "pods/keys.json"
+
+
+def run(*cmd):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def load(text):
+    try:
+        return json.loads(text)
+    except ValueError:
+        return None
+
+
+_airpods = {}
+
+
+def is_apple(mac):
+    if mac not in _airpods:
+        info = run("bluetoothctl", "info", mac).lower()
+        if "modalias" not in info:
+            return False
+        _airpods[mac] = APPLE in info
+    return _airpods[mac]
+
+
+def outputs():
+    """Connected Apple headphones: {mac: (sink name, label)}"""
+    found = {}
+    for s in load(run("pactl", "-f", "json", "list", "sinks")) or []:
+        mac = (s.get("properties") or {}).get("api.bluez5.address", "").upper()
+        if mac and is_apple(mac):
+            found[mac] = (s["name"], s.get("description", ""))
+    return found
+
+
+def microphones():
+    """Microphones of connected Bluetooth headphones: ({mac: name}, Pods' own or None)"""
+    plain, pods = {}, None
+    for s in load(run("pactl", "-f", "json", "list", "sources")) or []:
+        name = s["name"]
+        if name.startswith("pods_input."):
+            pods = name
+        elif name.startswith("bluez_input."):
+            plain[name[len("bluez_input."):].replace("_", ":")[:17].upper()] = name
+    return plain, pods
+
+
+def choose_mic(sound, mac, worn, plain, pods):
+    """Microphone that belongs with the pair playing sound, or None to leave it."""
+    if sound is None or (sound == mac and not worn):
+        return None
+    if sound == mac and pods:
+        return pods
+    return plain.get(sound)
+
+
+def watched(status, sinks):
+    """MAC of the pair Pods is linked to, or None."""
+    name = status.get("device_name") or ""
+    hits = [m for m, (_, label) in sinks.items() if name and label.startswith(name)]
+    if len(hits) == 1:
+        return hits[0]
+    try:
+        raw = json.loads(KEYS.read_text())["device"].upper()
+        mac = ":".join(raw[i:i + 2] for i in range(0, 12, 2))
+    except (OSError, ValueError, KeyError, AttributeError):
+        return None
+    return mac if mac in sinks else None
+
+
+def choose(mac, worn, macs, current):
+    """MAC to switch to, or None to leave things alone."""
+    if mac is None or mac not in macs:
+        return None
+    if worn:
+        return mac if current != mac else None
+    others = [m for m in macs if m != mac]
+    # Only move away from the pair that was taken off, never from speakers.
+    return others[0] if current == mac and len(others) == 1 else None
+
+
+def handoff(mac, worn, sinks, current):
+    """The unworn watched pair to disconnect so Pods moves to the worn one, or None."""
+    if mac and not worn and current and current != mac and mac in sinks:
+        return mac
+    return None
+
+
+def look(status):
+    sinks = outputs()
+    mac = watched(status, sinks) if status.get("connected") else None
+    worn = any((status.get(s) or {}).get("in_ear") for s in ("left", "right"))
+    return sinks, mac, worn
+
+
+def current_mac(sinks):
+    name = run("pactl", "get-default-sink").strip()
+    return next((m for m, (n, _) in sinks.items() if n == name), None)
+
+
+def reader(cmd, tag, q):
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True)
+    for line in p.stdout:
+        q.put((tag, line))
+    q.put(("end", tag))
+
+
+def main():
+    q = queue.Queue()
+    for cmd, tag in ((["pods", "watch"], "pods"), (["pactl", "subscribe"], "audio")):
+        threading.Thread(target=reader, args=(cmd, tag, q), daemon=True).start()
+    status, handled, due, leave = {}, None, None, None  # leave: (mac, when)
+    while True:
+        wake = min(t for t in (due, leave and leave[1]) if t) if (due or leave) else None
+        try:
+            tag, line = q.get(timeout=max(0, wake - time.monotonic()) if wake else None)
+        except queue.Empty:
+            due = None
+            sinks, mac, worn = look(status)
+            plain, pods = microphones()
+            off = handoff(mac, worn, sinks, current_mac(sinks))
+            if not off:
+                leave = None
+            elif not leave or leave[0] != off:
+                leave = (off, time.monotonic() + HANDOFF)
+            elif time.monotonic() >= leave[1]:
+                print(f"disconnecting {sinks[off][1]} so Pods follows the pair being worn", flush=True)
+                run("bluetoothctl", "disconnect", off)
+                leave = None
+            state = (mac, worn, frozenset(sinks), frozenset(plain), pods)
+            if state == handled:
+                continue
+            handled = state
+            current = current_mac(sinks)
+            target = choose(mac, worn, sinks, current)
+            if target:
+                print(f"sound -> {sinks[target][1]}", flush=True)
+                run("pactl", "set-default-sink", sinks[target][0])
+            mic = choose_mic(target or current, mac, worn, plain, pods)
+            if mic and mic != run("pactl", "get-default-source").strip():
+                print(f"microphone -> {mic}", flush=True)
+                run("pactl", "set-default-source", mic)
+            continue
+        if tag == "end":
+            sys.exit(f"{line} stopped; systemd will start this again")
+        if tag == "pods":
+            new = load(line)
+            if not isinstance(new, dict):
+                continue
+            key = lambda s: (s.get("connected"), s.get("device_name"),
+                             *((s.get(x) or {}).get("in_ear") for x in ("left", "right")))
+            changed, status = key(new) != key(status), new
+            if changed:
+                due = time.monotonic() + SETTLE
+        elif ("'new'" in line or "'remove'" in line) and (" sink #" in line or " source #" in line):
+            due = time.monotonic() + SETTLE
+
+
+if __name__ == "__main__":
+    if "--status" in sys.argv:
+        st = load(run("pods", "status")) or {}
+        sinks, mac, worn = look(st)
+        cur = current_mac(sinks)
+        target = choose(mac, worn, sinks, cur)
+        label = lambda m: sinks[m][1] if m else "-"
+        print("connected:  ", ", ".join(l for _, l in sinks.values()) or "-")
+        print("watched:    ", label(mac), "(worn)" if worn else "(not worn)")
+        print("sound now:  ", label(cur) if cur else "not AirPods")
+        print("would move: ", label(target) if target else "no")
+        print("mic now:    ", run("pactl", "get-default-source").strip())
+        print("mic wanted: ", choose_mic(target or cur, mac, worn, *microphones()) or "leave as is")
+        off = handoff(mac, worn, sinks, cur)
+        print("hand off:   ", f"disconnect {label(off)} after {HANDOFF:.0f}s off" if off else "no")
+    else:
+        main()

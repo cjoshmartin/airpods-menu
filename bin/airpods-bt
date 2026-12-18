@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+"""Paired AirPods for the AirPods bar menu.
+
+  airpods-bt list               JSON list: [{"mac", "name", "connected"}]
+  airpods-bt connect MAC        connect that pair
+  airpods-bt disconnect MAC     disconnect that pair
+"""
+import json, re, subprocess, sys
+
+MAC = re.compile(r"^([0-9A-F]{2}:){5}[0-9A-F]{2}$")
+
+
+def btctl(*args, timeout=8):
+    try:
+        return subprocess.run(["bluetoothctl", *args], capture_output=True, text=True,
+                              timeout=timeout).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def info(mac):
+    out = {}
+    for line in btctl("info", mac).splitlines():
+        if ":" in line:
+            k, v = line.strip().split(":", 1)
+            out.setdefault(k.strip(), v.strip())
+    return out
+
+
+def paired_airpods():
+    found = []
+    for line in btctl("devices", "Paired").splitlines():
+        parts = line.split(" ", 2)
+        if len(parts) < 3 or parts[0] != "Device" or not MAC.match(parts[1]):
+            continue
+        d = info(parts[1])
+        # Apple (vendor 004C) audio devices only: AirPods, AirPods Max, Beats.
+        if "v004C" not in d.get("Modalias", "") or not d.get("Icon", "").startswith("audio"):
+            continue
+        found.append({"mac": parts[1], "name": (d.get("Alias") or d.get("Name") or parts[1])[:60],
+                      "connected": d.get("Connected") == "yes"})
+    return sorted(found, key=lambda x: x["name"].lower())
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "list"
+    if cmd == "list":
+        print(json.dumps(paired_airpods()))
+        return 0
+    if cmd in ("connect", "disconnect") and len(sys.argv) == 3 and MAC.match(sys.argv[2]):
+        out = btctl(cmd, sys.argv[2], timeout=20)
+        ok = "Successful" in out or "successful" in out
+        if not ok:
+            last = [l for l in out.splitlines() if l.strip()]
+            print(last[-1][:160] if last else f"Could not {cmd}.", file=sys.stderr)
+        return 0 if ok else 1
+    print(__doc__.strip(), file=sys.stderr)
+    return 2
+
+
+sys.exit(main())
