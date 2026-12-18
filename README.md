@@ -7,6 +7,10 @@ An AirPods menu for the Omarchy bar. It adds these to the one that comes with th
 - **Skipping songs** by squeezing twice or three times.
 - **Follow the pair you're wearing:** sound and the microphone move to it.
 
+| The menu | Choosing what a squeeze does |
+|---|---|
+| <img src="screenshots/menu.png" width="380" alt="The AirPods menu, with a connect switch, battery levels, listening modes and the Presses section"> | <img src="screenshots/presses.png" width="380" alt="The Presses section with Left AirPod and Squeeze twice open, listing the actions to choose from, with Volume down chosen"> |
+
 ## Install or update
 
 This needs the `pods` package, with its service running:
